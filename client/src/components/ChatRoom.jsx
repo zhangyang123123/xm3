@@ -20,11 +20,6 @@ export default function ChatRoom({ nickname }) {
   const unreadCountRef = useRef(0);
   const isVisibleRef = useRef(document.visibilityState === 'visible');
   const selfIdRef = useRef(null);
-  const nicknameRef = useRef(nickname);
-
-  useEffect(() => {
-    nicknameRef.current = nickname;
-  }, [nickname]);
 
   useEffect(() => {
     selfIdRef.current = selfId;
@@ -65,6 +60,7 @@ export default function ChatRoom({ nickname }) {
 
   useEffect(() => {
     let destroyed = false;
+    let manualClose = false;
 
     const connect = () => {
       if (destroyed) return;
@@ -74,7 +70,7 @@ export default function ChatRoom({ nickname }) {
       ws.onopen = () => {
         if (destroyed) return;
         setConnected(true);
-        ws.send(JSON.stringify({ type: 'join', nickname: nicknameRef.current }));
+        ws.send(JSON.stringify({ type: 'join', nickname }));
         pingTimerRef.current = setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'ping' }));
@@ -85,8 +81,13 @@ export default function ChatRoom({ nickname }) {
       ws.onclose = () => {
         if (destroyed) return;
         setConnected(false);
-        if (pingTimerRef.current) clearInterval(pingTimerRef.current);
-        reconnectTimerRef.current = setTimeout(connect, 2000);
+        if (pingTimerRef.current) {
+          clearInterval(pingTimerRef.current);
+          pingTimerRef.current = null;
+        }
+        if (!manualClose) {
+          reconnectTimerRef.current = setTimeout(connect, 2000);
+        }
       };
 
       ws.onerror = () => {
@@ -129,13 +130,21 @@ export default function ChatRoom({ nickname }) {
 
     return () => {
       destroyed = true;
+      manualClose = true;
+      if (pingTimerRef.current) {
+        clearInterval(pingTimerRef.current);
+        pingTimerRef.current = null;
+      }
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
       if (wsRef.current) {
         try { wsRef.current.close(); } catch (e) {}
+        wsRef.current = null;
       }
-      if (pingTimerRef.current) clearInterval(pingTimerRef.current);
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     };
-  }, []);
+  }, [nickname]);
 
   const sendMessage = (content) => {
     if (!content.trim() || !wsRef.current) return;

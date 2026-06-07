@@ -14,9 +14,11 @@ app.use(express.json());
 const PORT = 3001;
 const HEARTBEAT_TIMEOUT = 30000;
 const MAX_HISTORY = 100;
+const RECONNECT_GRACE_MS = 2000;
 
 const onlineUsers = new Map();
 const messageHistory = [];
+const pendingLeaves = new Map();
 
 function broadcast(data) {
   const message = JSON.stringify(data);
@@ -41,11 +43,42 @@ function addHistoryMessage(msg) {
   }
 }
 
+function cancelPendingLeave(nickname) {
+  const pending = pendingLeaves.get(nickname);
+  if (pending) {
+    clearTimeout(pending.timer);
+    pendingLeaves.delete(nickname);
+    return pending.prevId;
+  }
+  return null;
+}
+
+function scheduleLeave(userId, nickname) {
+  const timer = setTimeout(() => {
+    const pending = pendingLeaves.get(nickname);
+    if (!pending || pending.prevId !== userId) return;
+    pendingLeaves.delete(nickname);
+    onlineUsers.delete(userId);
+
+    const sysMsg = {
+      id: uuidv4(),
+      type: 'system',
+      content: `${nickname} 离开了聊天室`,
+      timestamp: Date.now(),
+    };
+    addHistoryMessage(sysMsg);
+    broadcast({ type: 'users', users: getUserList() });
+    broadcast({ type: 'message', message: sysMsg });
+  }, RECONNECT_GRACE_MS);
+
+  pendingLeaves.set(nickname, { timer, prevId: userId });
+}
+
 wss.on('connection', (ws) => {
-  const clientId = uuidv4();
+  let clientId = uuidv4();
   let userData = null;
   let heartbeatTimer = null;
-  let nickname = null;
+  let currentNickname = null;
 
   function resetHeartbeat() {
     if (heartbeatTimer) clearTimeout(heartbeatTimer);
@@ -76,29 +109,35 @@ wss.on('connection', (ws) => {
     }
 
     if (data.type === 'join') {
-      nickname = (data.nickname || '').trim().slice(0, 20);
-      if (!nickname) nickname = `用户${clientId.slice(0, 4)}`;
+      currentNickname = (data.nickname || '').trim().slice(0, 20);
+      if (!currentNickname) currentNickname = `用户${clientId.slice(0, 4)}`;
 
-      userData = { id: clientId, nickname, ws };
+      const prevId = cancelPendingLeave(currentNickname);
+      const isReconnect = prevId !== null;
+      if (isReconnect) clientId = prevId;
+
+      userData = { id: clientId, nickname: currentNickname, ws };
       onlineUsers.set(clientId, userData);
 
       ws.send(JSON.stringify({
         type: 'init',
         selfId: clientId,
-        nickname,
+        nickname: currentNickname,
         users: getUserList(),
         history: messageHistory,
       }));
 
-      const sysMsg = {
-        id: uuidv4(),
-        type: 'system',
-        content: `${nickname} 加入了聊天室`,
-        timestamp: Date.now(),
-      };
-      addHistoryMessage(sysMsg);
+      if (!isReconnect) {
+        const sysMsg = {
+          id: uuidv4(),
+          type: 'system',
+          content: `${currentNickname} 加入了聊天室`,
+          timestamp: Date.now(),
+        };
+        addHistoryMessage(sysMsg);
+        broadcast({ type: 'message', message: sysMsg });
+      }
       broadcast({ type: 'users', users: getUserList() });
-      broadcast({ type: 'message', message: sysMsg });
       return;
     }
 
@@ -125,18 +164,9 @@ wss.on('connection', (ws) => {
     if (heartbeatTimer) clearTimeout(heartbeatTimer);
     if (!userData) return;
 
-    const leftNickname = userData.nickname;
-    onlineUsers.delete(clientId);
-
-    const sysMsg = {
-      id: uuidv4(),
-      type: 'system',
-      content: `${leftNickname} 离开了聊天室`,
-      timestamp: Date.now(),
-    };
-    addHistoryMessage(sysMsg);
-    broadcast({ type: 'users', users: getUserList() });
-    broadcast({ type: 'message', message: sysMsg });
+    const nickname = userData.nickname;
+    cancelPendingLeave(nickname);
+    scheduleLeave(clientId, nickname);
   }
 
   ws.on('close', handleDisconnect);
